@@ -522,7 +522,8 @@ def _conn():
         # opens with `RESULT: <absolute path>` lines is verified at send time
         # (path exists, is a file, mtime >= the task's dispatch ts) and stamped
         # result='CLEAN' / 'UNVERIFIED: <why>' / 'UNSOLVABLE: <why>' /
-        # 'REPLAN: <why>' (NULL = no status line). The hub
+        # 'REPLAN: <why>' / 'HANDOFF: <file>' / 'BLOCKED: <why>' /
+        # 'RESTATED: <paths>' (NULL = no status line). The hub
         # watcher holds CLEAN replies (announced=0) instead of signalling
         # `NEW MSG` and flushes them as one-line `DONE #task <- X RESULT: path`
         # summaries — the hub never has to peek the body. announced defaults
@@ -610,6 +611,16 @@ class LinkRefused(Exception):
     requeues until auto-fail). Also raised (2026-10-31) for `send --for-task N`
     when the sender is not the hub, the row is not a hub->worker task, or N is
     not an open hub task (see _open_hub_task)."""
+
+
+class ProtocolRefused(Exception):
+    """A worker->hub reply whose opening status line is incomplete under the
+    result protocol (2026-11-01, from LoopX's typed blocked writeback and
+    delivery_outcome, see the comment above _STATUS_WORDS): a `BLOCKED:` body
+    missing its `evidence:` or `resume:` line, or a `RESULT:` body missing
+    `OUTCOME: PRODUCT | REVISION | RESTATED`. Refused at send time (exit 3,
+    nothing queued) so the worker fixes the reply instead of closing the task
+    with a body the hub cannot act on."""
 
 
 class StarViolation(Exception):
@@ -825,7 +836,8 @@ def _open_hub_task(conn, tid, hub):
 # 2026-10-31 task subscription (DeepSeek Super-agent article: follow-up events that
 # reach the subscribed worker directly, not through the router's model turn, cut
 # router decisions ~30% and cached-token reads ~37%). Only a CLEAN reply forwards:
-# no RESULT line, UNVERIFIED, UNSOLVABLE / REPLAN / HANDOFF, fail, done and ack all
+# no RESULT line, UNVERIFIED, RESTATED, UNSOLVABLE / REPLAN / HANDOFF / BLOCKED, fail,
+# done and ack all
 # stay with the hub, which must read them itself.
 _FWD_EXCERPT_LINES = 20
 
@@ -1183,8 +1195,26 @@ _RESULT_LINE = re.compile(r"^\s*RESULT\s*[:：]\s*(.+?)\s*$")   # single line, a
 # 2026-10-21: `HANDOFF: <handoff file>` = the role stopped because its quota window is
 # nearly spent (the hub clock asked it to, see _clock_handoff); another role continues
 # from that file. Verdict `handoff`: a capacity event, not a quality outcome.
-_STATUS_WORDS = ("UNSOLVABLE", "REPLAN", "HANDOFF")
+# 2026-11-01 (LoopX control plane, docs/quota-allocation.md "typed blocked writeback"
+# and "delivery_outcome"): `BLOCKED: <what blocks>` = the task cannot continue until a
+# named condition holds; the body must also carry `evidence: <error line | path |
+# #taskN.role>` and `resume: <condition the hub can check or schedule>`, else send()
+# raises ProtocolRefused — a prose-only 卡住了 leaves the hub nothing to schedule.
+# Verdict `blocked` (capacity/dependency, not quality). A RESULT reply must carry
+# `OUTCOME: PRODUCT | REVISION | RESTATED` in its header (among the RESULT lines):
+# PRODUCT = a new product that passed the brief's 完成判据; REVISION = an existing
+# product changed on findings (review round; DONE line shows [REVISION]); RESTATED =
+# known evidence reorganised, an already-known negative probe repeated, or a report
+# of what was already known — stored as result 'RESTATED: <paths>', never CLEAN, so
+# the hub reads it and decides instead of counting it as done (verdict `restated`).
+# A RESULT body without an OUTCOME line is refused at send.
+_STATUS_WORDS = ("UNSOLVABLE", "REPLAN", "HANDOFF", "BLOCKED")
 _STATUS_LINE = re.compile(r"^\s*(" + "|".join(_STATUS_WORDS) + r")\s*[:：]\s*(.*?)\s*$", re.I)
+_OUTCOME_WORDS = ("PRODUCT", "REVISION", "RESTATED")
+_OUTCOME_LINE = re.compile(r"^\s*OUTCOME\s*[:：]\s*([A-Za-z]+)\s*$", re.I)
+_BLOCKED_FIELDS = ("evidence", "resume")
+_BLOCKED_FIELD = re.compile(r"^\s*[-*]?\s*(evidence|resume)\s*[:：]\s*(\S.*)$", re.I | re.M)
+_VERDICT_WORDS = _STATUS_WORDS + ("RESTATED",)   # result-column first words that set a verdict
 _HOLD_SECS = float(os.environ.get("IPC_HOLD_SECS", "900"))   # max wait for a CLEAN reply = the 15-min slice rule
 
 
@@ -1203,23 +1233,64 @@ def _result_paths(body):
             continue
         m = _RESULT_LINE.match(line)
         if not m:
+            if _OUTCOME_LINE.match(line):   # 2026-11-01: OUTCOME is part of the header
+                continue
             break
         out.append(m.group(1).strip("`'\" "))
     return out
+
+
+def _result_outcome(body):
+    """The OUTCOME word of the header (the RESULT / OUTCOME lines that OPEN the
+    body), upper-cased, or None. An OUTCOME line after the header is prose."""
+    started = False
+    for line in (body or "").splitlines():
+        if not line.strip():
+            if started:
+                break
+            continue
+        started = True
+        m = _OUTCOME_LINE.match(line)
+        if m:
+            return m.group(1).upper()
+        if not _RESULT_LINE.match(line):
+            break
+    return None
 
 
 def _verify_result(conn, body, task_id):
     """Return 'CLEAN', 'UNVERIFIED: <why>' or None (no RESULT line) for a linked
     reply body. CLEAN iff the body OPENS with >=1 RESULT line and every path is
     absolute, an existing regular file, and modified at/after the parent task's
-    dispatch ts. A body opening with UNSOLVABLE:/REPLAN:/HANDOFF: returns that status."""
+    dispatch ts. A body opening with UNSOLVABLE:/REPLAN:/HANDOFF:/BLOCKED: returns that
+    status; BLOCKED without `evidence:` and `resume:` lines, and a RESULT body without
+    an OUTCOME line, raise ProtocolRefused (2026-11-01). `OUTCOME: RESTATED` returns
+    'RESTATED: <paths>' instead of CLEAN."""
     first = next((l for l in (body or "").splitlines() if l.strip()), "")
     ms = _STATUS_LINE.match(first)
     if ms:
-        return f"{ms.group(1).upper()}: {ms.group(2) or '(no reason given)'}"
+        word = ms.group(1).upper()
+        if word == "BLOCKED":
+            found = {m.group(1).lower() for m in _BLOCKED_FIELD.finditer(body or "")}
+            missing = [f for f in _BLOCKED_FIELDS if f not in found]
+            if missing:
+                raise ProtocolRefused(
+                    f"BLOCKED reply without {' and '.join(m + ':' for m in missing)} — add "
+                    f"`evidence: <error line | path | #taskN.role>` and "
+                    f"`resume: <condition the hub can check or schedule>` lines")
+        return f"{word}: {ms.group(2) or '(no reason given)'}"
     paths = _result_paths(body)
     if not paths:
         return None
+    outcome = _result_outcome(body)
+    if outcome is None:
+        raise ProtocolRefused(
+            "RESULT reply without an OUTCOME line — add `OUTCOME: PRODUCT` (new product, "
+            "brief's 完成判据 passed), `OUTCOME: REVISION` (existing product changed on "
+            "findings) or `OUTCOME: RESTATED` (known evidence reorganised, nothing new) "
+            "right after the RESULT lines")
+    if outcome not in _OUTCOME_WORDS:
+        raise ProtocolRefused(f"OUTCOME: {outcome} is not one of {' | '.join(_OUTCOME_WORDS)}")
     row = conn.execute("SELECT ts FROM messages WHERE id=?", (task_id,)).fetchone()
     try:
         dispatched = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").timestamp()
@@ -1232,6 +1303,8 @@ def _verify_result(conn, body, task_id):
             return f"UNVERIFIED: missing: {p}"
         if os.path.getmtime(p) < dispatched - 60:   # 60 s clock/rounding slack
             return f"UNVERIFIED: older than task #{task_id}: {p}"
+    if outcome == "RESTATED":
+        return "RESTATED: " + ", ".join(paths)
     return "CLEAN"
 
 
@@ -1682,15 +1755,15 @@ def fold_ledger(rows):
 def _auto_verdict(outcome, attempts, result):
     """Code-set verdict, most decisive first: fail (fail reply, cancel, reaper
     auto-fail) > redispatch (claimed more than once) > unsolvable / replan /
-    handoff (the reply's opening status line, as already parsed into `result` by
-    _verify_result) > pass. Only `rework` needs the hub's hand (grade); a missed
+    handoff / blocked / restated (the reply's status line or OUTCOME: RESTATED, as
+    already parsed into `result` by _verify_result) > pass. Only `rework` needs the hub's hand (grade); a missed
     grade records an extra pass."""
     if outcome in ("fail", "cancel"):
         return "fail"
     if (attempts or 0) > 1:
         return "redispatch"
     status = (result or "").split(":", 1)[0]
-    return status.lower() if status in _STATUS_WORDS else "pass"
+    return status.lower() if status in _VERDICT_WORDS else "pass"
 
 
 def _ledger_append(rec):
@@ -1844,7 +1917,8 @@ def grade(task_id, verdict=None, reason=None, used_new=None, findings=None):
     THIS project `rework` with a reason (a reply A used but had to redo), undo that
     with `pass`, and/or record `used_new` (how A used the reply's NEW items), by
     APPENDING a correction row (see the key comment). rework/pass apply only over
-    pass/rework: fail, redispatch, replan, unsolvable and handoff come from code and stand.
+    pass/rework: fail, redispatch, replan, unsolvable, handoff, blocked and restated come
+    from code and stand.
     Only fields that would change are written; when none would, nothing is
     appended. Returns (folded row, correction row or None for a no-op); raises
     LookupError (no row) or ValueError (verdict refused, or the ledger lock not
@@ -1951,6 +2025,8 @@ def _flush_held(conn, me, force=False):
             return True
     for mid, _ts, sender, body, task, n_new in held:
         paths = ", ".join(_result_paths(body)) or "?"
+        if _result_outcome(body) == "REVISION":   # 2026-11-01: a review-round rewrite
+            paths += " [REVISION]"
         tail = _summary_suffix(task, sender, n_new, mid, me, new_types_tag(body))
         note = "" if n_new else ", no peek needed"
         tail += _fwd_suffix(conn, mid, task)   # 2026-10-31: --for-task forward already sent
@@ -3437,7 +3513,7 @@ def watch(me, interval, allow_file_stdout=False):
                     # a bare `python ipc.py` copy-pasted from this signal
                     # fails (ipc.py is not in the project cwd).
                     tag = ""
-                    if result and result.split(":", 1)[0] in _STATUS_WORDS:
+                    if result and result.split(":", 1)[0] in _VERDICT_WORDS:
                         tag = f" [{result.split(':', 1)[0]}]"
                     if mtype in ("reply", "fail") and in_reply_to is not None:
                         # 2026-10-17: stored NEW item count + the quotable anchor
@@ -4006,9 +4082,12 @@ def main():
                         elif r and r[1] is not None:
                             print(f"RESULT none  (body does not OPEN with a `RESULT: "
                                   f"<absolute path>` line — hub will read the full body; "
-                                  f"put one on the first line when the task produced a file, "
+                                  f"put one on the first line when the task produced a file "
+                                  f"(plus `OUTCOME: PRODUCT|REVISION|RESTATED` in the header), "
                                   f"`UNSOLVABLE: <why>` when it cannot be done, "
-                                  f"`REPLAN: <wrong premise>` when the brief itself is wrong)")
+                                  f"`REPLAN: <wrong premise>` when the brief itself is wrong, "
+                                  f"`BLOCKED: <what>` + `evidence:` + `resume:` lines when a "
+                                  f"named condition must hold first)")
                         if row and row[0] in ("reply", "fail") and row[4]:
                             types = new_types_tag(args.body) if row[5] else ""
                             print(f"ANCHOR {row[4]}  NEW items={row[5] or 0}"
@@ -4032,6 +4111,9 @@ def main():
                 any_refused = True
                 print(f"REFUSED-LINK  {e}  (NOT queued; `pending --hub A` lists "
                       f"open task ids)")
+            except ProtocolRefused as e:
+                any_refused = True
+                print(f"REFUSED-PROTOCOL  {e}  (NOT queued; fix the reply header and resend)")
             except SquatterHeartbeat as e:
                 any_refused = True
                 pid = e.args[1] if len(e.args) > 1 else "?"
@@ -4084,7 +4166,7 @@ def main():
                 # Rows are claimed already; bodies stay for peek.
                 for mid, ts, sender, body, mtype, irt, sess, result, n_new, att in rows:
                     tag = ""
-                    if result and result.split(":", 1)[0] in _STATUS_WORDS:
+                    if result and result.split(":", 1)[0] in _VERDICT_WORDS:
                         tag = f" [{result.split(':', 1)[0]}]"
                     if mtype in ("reply", "fail") and irt is not None:
                         tag += _new_tag(n_new, body) + f" anchor {_anchor(irt, sender)}"
