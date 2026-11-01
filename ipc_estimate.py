@@ -17,7 +17,8 @@ variant tier before the vendor tag, and `fail` rows never enter a duration sampl
   python ~/.claude/ipc/ipc_estimate.py rank --type 取数 [--open] [--roles B,D,E]
 
 2026-10-17 routing (memory ipc-record-dedup-plan-20261017): rows carry `type` (the
-brief's 类型: field), `verdict` (pass|rework|redispatch|fail|replan|unsolvable|handoff),
+brief's 类型: field), `verdict` (pass|rework|redispatch|fail|replan|unsolvable|handoff|
+blocked|restated),
 `new_items` and `used_new`. `rank` prints one line per candidate role for one task
 type; the role level is that role's rows under its CURRENT model ($ModelTag), the
 cell is the same rows of that type, and thin cells are shrunk toward the role
@@ -210,8 +211,9 @@ def timed(r):
     rate and drove the budget below what real work needs.) Fail rows still
     count toward `fail%` in stats. Cancel rows (a claimed task the hub cancelled,
     2026-10-17) measure dispatch->cancel, not work, and are excluded the same way;
-    so are handoff rows (partial work, 2026-10-21)."""
-    return minutes(r) is not None and r.get("outcome") not in ("fail", "cancel") and verdict_of(r) != "handoff"
+    so are handoff rows (partial work, 2026-10-21) and blocked rows (2026-11-01)."""
+    return (minutes(r) is not None and r.get("outcome") not in ("fail", "cancel")
+            and verdict_of(r) not in ("handoff", "blocked"))
 
 
 def row_type(r):

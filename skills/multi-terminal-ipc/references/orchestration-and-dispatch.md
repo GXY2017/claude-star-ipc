@@ -95,9 +95,14 @@ rules (guard-safe constraints verbatim; preprocessed inputs ship as files).
    <路径>，每份含来源 URL". The worker self-checks against it before replying;
    A accepts against it on receipt. `ipc_brief_lint.py` check C refuses a brief
    without it. Do not write the closing protocol or today's date into the brief:
-   `ipc_dispatch.ps1` appends both (RESULT / UNSOLVABLE / REPLAN, knowledge
-   cutoff). On a `[REPLAN]` reply, A fixes the premise and writes a new brief;
-   on `[UNSOLVABLE]`, A reroutes or reports — never re-sends the same brief.
+   `ipc_dispatch.ps1` appends both (RESULT + OUTCOME / UNSOLVABLE / REPLAN / BLOCKED,
+   knowledge cutoff). On a `[REPLAN]` reply, A fixes the premise and writes a new brief;
+   on `[UNSOLVABLE]`, A reroutes or reports — never re-sends the same brief; on
+   `[BLOCKED]` (2026-11-01), A writes the reply's `resume:` condition into the ledger's
+   已封堵路径 and re-dispatches with the same `--submit-id` once it holds; on
+   `[RESTATED]`, A reads the body and either accepts it (the brief asked for a
+   restatement) or replies with what is still missing — a RESTATED reply never closes
+   the acceptance line by itself.
 6. **Shared view, separate writers, central ruling** (user decision
    2026-10-22, from one project's case post-mortem: 69 briefs, 17 review
    rounds, most bytes were restated background and receipts repeating briefs;

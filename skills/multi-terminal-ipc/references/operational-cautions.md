@@ -33,7 +33,20 @@
    itself is wrong. Both reach A as `NEW MSG … [UNSOLVABLE]` / `[REPLAN]`; on REPLAN, A
    rewrites the brief instead of re-sending it. A third, `HANDOFF: <handoff file>`
    (2026-10-21), is sent only on the hub clock's quota request (caution 14) and reaches
-   A as `[HANDOFF]`. `ipc_dispatch.ps1` appends this protocol
+   A as `[HANDOFF]`. **Two more (2026-11-01, from LoopX's typed blocked writeback and
+   delivery_outcome; authority: the comment above `_STATUS_WORDS` in `ipc.py`):** a RESULT
+   reply carries `OUTCOME: PRODUCT | REVISION | RESTATED` in its header; PRODUCT and
+   REVISION are CLEAN (REVISION shows as `[REVISION]` on the DONE line), RESTATED (known
+   evidence reorganised, a known negative probe repeated, nothing new) is stored as
+   `RESTATED:` and reaches A as `NEW MSG … [RESTATED]` for a full read, verdict
+   `restated`, never counted as done; a RESULT body without an OUTCOME line is refused at
+   send (`REFUSED-PROTOCOL`, exit 3, nothing queued). `BLOCKED: <what blocks>` = cannot
+   continue until a named condition holds; the body must carry `evidence: <error line |
+   path | #taskN.role>` and `resume: <condition A can check or schedule>` or send refuses
+   it; reaches A as `[BLOCKED]`, verdict `blocked` (capacity/dependency, not quality;
+   excluded from duration samples like handoff); A writes the resume condition into the
+   ledger's 已封堵路径 and re-dispatches with the same `--submit-id` once it holds.
+   `ipc_dispatch.ps1` appends this protocol
    and today's date to every brief by code. Auto-link happens only when exactly one task is open; with several,
    an unlinked reply is refused (2026-09-16 — the old oldest-open guess bound F's
    "#1566 回执" to #1567). A `--type note` never closes anything. Call `ack` periodically on a long
