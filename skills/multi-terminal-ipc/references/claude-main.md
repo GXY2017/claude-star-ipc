@@ -98,5 +98,6 @@ worker 不自报额度(2026-08-29 决定不变);由时钟从文件读各角色�
   10 分钟内没等到 `[HANDOFF]` 且 pane 已是配额横幅 → 按第 3 条改派,以产物文件现状为准。
 - `... | handoff request NOT sent (pane BLOCKED-PROMPT)`:先按第 3 条解开 pane,时钟每轮自动重试。
 - `... | queued, not started`:`cancel --task N --by A`,改派有余量的角色。
+- `IDLE-ROLE D parked 61 min with no open task (idle since 13:02) | hub decides: ...`(2026-11-01,用户决定;时钟对空闲超过 1 小时、无在途单、盯哨仍活着的角色每段空闲只报一次):A 自己判断,不问用户——看台账「下一步」,一小时内还会派给这个角色就留着(每 30 分钟一次 Monitor 重挂等于一整个模型回合,这是留它的代价);不会再派(案子进入收尾综合、该角色的分工已结清、或要等的外部条件超过一小时)就直接退出它:`pwsh ~/.claude/ipc/ipc_pane_exit.ps1 -Role D`,台账记一行「D 已退出,原因」;之后要用再 `ipc_wezterm_launch.ps1 -Project "<cwd>" -Roles D`,探测并消掉通知后才派单。代码只提示,从不替 A 退角色。
 - `QUOTA-HANDOFF hub A 5h=86%@...`:A 自己的窗口到 85%(与用户会话共用):立即把 `_A_ledger.md` 补到最新(在途单、已定决策、下一步),不再派新单;worker 照常跑,回复留在信箱。
 - 窗口来源:A/X 读 statusline 状态,C/E 读 Codex rollout,B(Kimi Code)、F(智谱)读厂商用量接口(2026-10-21 起,缓存 60 秒)。D(DeepSeek)按量计费、没有窗口,只能靠增量落盘规则,撞线后按第 3 条改派。

@@ -2903,6 +2903,73 @@ def _clock_hub_quota(hub, hs, now_ts, emit, readonly):
          "their replies wait in the mailbox")
 
 
+# 2026-11-01 IDLE-ROLE advisory (user decision after the LoopX evaluation, memory
+# ipc-idle-watcher-cost-todo-20261018): a parked worker role with no open hub task
+# re-arms its 30-min Monitor forever, each re-arm a full model turn that re-reads
+# the whole cached context. The clock reports ONE line per idle stretch once the
+# stretch exceeds _IDLE_ROLE_S (default 1 h = the Anthropic prompt-cache TTL, past
+# which the role's next turn rebuilds the cache anyway, so keeping the pane warm
+# bought nothing). The hub judges whether it still needs the role and exits it
+# (`ipc_pane_exit.ps1 -Role X`) or keeps it; code never exits a role. A stretch
+# starts at the later of the role's last mailbox message and the first tick that
+# saw it parked without a task; a newer message or an open task resets it.
+_IDLE_ROLE_S = float(os.environ.get("IPC_IDLE_ROLE_S", str(60 * 60)))
+_IDLE_HB_MAX_AGE = 30.0   # parked = watcher heartbeat this fresh (it beats every few seconds)
+
+
+def _parked_roles(hub):
+    """Roles whose --block watcher heartbeat is fresh, hub excluded, sorted."""
+    out = []
+    try:
+        names = os.listdir(_STATE_DIR)
+    except OSError:
+        return out
+    for name in names:
+        if not (name.startswith("_watcher_") and name.endswith(".alive")):
+            continue
+        who = name[len("_watcher_"):-len(".alive")]
+        if who and who != hub and watcher_alive(who, _IDLE_HB_MAX_AGE):
+            out.append(who)
+    return sorted(out)
+
+
+def _last_mailbox_ts(role):
+    """Epoch of the newest live-table message to or from `role`, or None."""
+    with _conn() as conn:
+        row = conn.execute("SELECT MAX(ts) FROM messages WHERE sender=? OR recipient=?",
+                           (role, role)).fetchone()
+    return _ts_epoch(row[0]) if row and row[0] else None
+
+
+def _clock_idle_roles(hub, hs, busy_roles, now_ts, emit, readonly):
+    """One IDLE-ROLE line per idle stretch per parked role (see the comment above).
+    State lives in the clock's hub part as hs["idle"][role] = {since, fired}."""
+    idle = hs.get("idle") if isinstance(hs.get("idle"), dict) else {}
+    nxt = {}
+    for role in _parked_roles(hub):
+        if role in busy_roles:
+            continue
+        last = _last_mailbox_ts(role)
+        prev = idle.get(role) if isinstance(idle.get(role), dict) else None
+        since = prev.get("since") if prev else None
+        if not isinstance(since, (int, float)) or isinstance(since, bool) or (last is not None and last > since):
+            since, fired = (last if last is not None else now_ts), False
+        else:
+            fired = bool(prev.get("fired"))
+        if not fired and now_ts - since >= _IDLE_ROLE_S:
+            mins = int((now_ts - since) // 60)
+            at = datetime.fromtimestamp(since).strftime("%H:%M")
+            emit(f"IDLE-ROLE {role} parked {mins} min with no open task (idle since {at}) | "
+                 f"hub decides: no dispatch to {role} planned within the hour -> "
+                 f"pwsh ~/.claude/ipc/ipc_pane_exit.ps1 -Role {role} (relaunch later with "
+                 f"ipc_wezterm_launch.ps1 -Roles {role}); else keep it (each 30-min Monitor "
+                 f"re-arm is a full model turn)")
+            fired = True
+        nxt[role] = {"since": float(since), "fired": fired}
+    if not readonly:
+        hs["idle"] = nxt
+
+
 _CLOCK_ABS_PATH = re.compile(r"[A-Za-z]:\\[^\s`'\"()（）,，。;；|<>]+")  # same shape as ipc_brief_lint
 _clock_last_error = None
 _clock_stdout_dead = threading.Event()
@@ -3248,11 +3315,14 @@ def clock_tick(hub, probe_fn=None, now=None, is_current=None, readonly=False):
             probe_fn = ipc_pane_probe.probe
         now = now or datetime.now()
         tasks = _clock_load(hub)
-        hs = {k: v for k, v in _clock_load(hub, "hub").items() if k == "handoff" and isinstance(v, str)}
+        hs = {k: v for k, v in _clock_load(hub, "hub").items()
+              if (k == "handoff" and isinstance(v, str)) or (k == "idle" and isinstance(v, dict))}
         live = {}
+        busy_roles = set()   # 2026-11-01: roles with any pending task are never IDLE-ROLE
         for rid, to, ts, st, attempts in (pending(hub, reap=False) if readonly else pending(hub)):
             t = _clock_entry(tasks.get(str(rid)))
             live[str(rid)] = t
+            busy_roles.add(to)
             try:
                 _clock_task(rid, to, ts, st, attempts, t, probe_fn, now, emit, readonly)
             except _ClockAbort:
@@ -3265,6 +3335,12 @@ def clock_tick(hub, probe_fn=None, now=None, is_current=None, readonly=False):
             raise
         except Exception as e:  # noqa: BLE001
             errors.append(f"hub quota {type(e).__name__}: {e}")
+        try:
+            _clock_idle_roles(hub, hs, busy_roles, now.timestamp(), emit, readonly)
+        except _ClockAbort:
+            raise
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"idle roles {type(e).__name__}: {e}")
         if is_current is not None and not is_current():
             return printed
         if not readonly:
